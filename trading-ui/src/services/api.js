@@ -47,3 +47,9 @@ export const fetchQuote = async (instrumentToken) => {
   const { data } = await api.get(`/quote/${instrumentToken}`)
   return data.data
 }
+
+// ── Range Levels ─────────────────────────────────────────────────
+export const fetchRanges = async () => {
+  const { data } = await api.get('/range')
+  return data.data
+}

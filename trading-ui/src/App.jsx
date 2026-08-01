@@ -1,9 +1,11 @@
-import { useState, useRef, useCallback, useEffect } from 'react'
+import { useState, useRef, useCallback, useEffect, useMemo } from 'react'
 import { Watchlist } from './components/Watchlist/Watchlist'
 import { CandlestickChart } from './components/Chart/CandlestickChart'
 import { QuotePanel } from './components/QuotePanel/QuotePanel'
 import { useTickWebSocket } from './hooks/useTickWebSocket'
 import { useOhlcv } from './hooks/useOhlcv'
+import { detectCrossover, getLatestEMA } from './utils/indicators'
+import { fetchRanges } from './services/api'
 import './App.css'
 
 // Add this helper above the App component
@@ -60,7 +62,30 @@ export default function App() {
   // Fetch historical candles for selected instrument
   const { candles, loading, error } = useOhlcv(selectedToken, interval, 500)
 
+  // Detect crossover whenever candles update
+  const crossover = useMemo(() => {
+    return candles.length > 20 ? detectCrossover(candles) : null
+  }, [candles])
+
+  // Current EMA values for display
+  const ema9Value  = useMemo(() => getLatestEMA(candles, 9),  [candles])
+  const ema15Value = useMemo(() => getLatestEMA(candles, 15), [candles])
+
+  //range levels for the nifty and banknifty instrument
+  const [ranges, setRanges] = useState([])
+
   const [hoveredCandle, setHoveredCandle] = useState(null)
+
+  useEffect(() => {
+    fetchRanges()
+      .then(setRanges)
+      .catch(err => console.warn('Range fetch failed (market may be closed):', err))
+  }, [])
+
+  // Find range for selected instrument
+  const selectedRange = ranges.find(r =>
+    selectedSymbol.includes('BANK') ? r.symbol === 'NIFTY BANK' : r.symbol === 'NIFTY 50'
+  )
 
   // Handle incoming ticks from WebSocket
   const handleTick = useCallback((tick) => {
@@ -101,6 +126,23 @@ export default function App() {
         {connected && isMarketOpen() ? '● Live' : isMarketOpen() ? '○ Connecting...' : '○ Market Closed'}
       </div>
 
+      {/* EMA signal bar */}
+      {(ema9Value || crossover) && (
+        <div className="ema-signal-bar">
+          <span className="ema-badge ema9">
+            9 EMA: {ema9Value?.toFixed(2)}
+          </span>
+          <span className="ema-badge ema15">
+            15 EMA: {ema15Value?.toFixed(2)}
+          </span>
+          {crossover && (
+            <span className={`ema-crossover ${crossover.type}`}>
+              {crossover.type === 'bullish' ? '▲ Bullish crossover' : '▼ Bearish crossover'}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Left panel — watchlist */}
       <Watchlist
         selectedToken={selectedToken}
@@ -118,6 +160,7 @@ export default function App() {
         interval={interval}
         onIntervalChange={setChartInterval}
         onCrosshairMove={setHoveredCandle}
+        rangeLevel={selectedRange} 
       />
 
       {/* Right panel — quote details */}

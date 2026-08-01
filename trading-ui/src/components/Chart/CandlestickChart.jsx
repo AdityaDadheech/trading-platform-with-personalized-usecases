@@ -1,12 +1,38 @@
 import { useEffect, useRef, useState } from 'react'
-import { createChart, CandlestickSeries } from 'lightweight-charts'
+import { createChart, CandlestickSeries, LineSeries } from 'lightweight-charts'
+import { calculateEMA, detectCrossover } from '../../utils/indicators'
+import { calculateEMA, detectCrossover, buildRangeLines } from '../../utils/indicators'
 import './CandlestickChart.css'
 
-export function CandlestickChart({ candles, loading, error, symbol, onNewTick, interval, onIntervalChange, onCrosshairMove }) {
+export function CandlestickChart({ candles, loading, error, symbol, onNewTick, interval, onIntervalChange, rangeLevel, onCrosshairMove }) {
+  const ema9Ref  = useRef(null)
+  const ema15Ref = useRef(null)
   const containerRef = useRef(null)
   const chartRef = useRef(null)
   const seriesRef = useRef(null)
   const [ohlcInfo, setOhlcInfo] = useState(null)
+  const rangeLinesRef = useRef([])
+
+  //Redraws line when range level changes
+  useEffect(() => {
+    if (!seriesRef.current) return
+
+    // Remove existing range lines
+    rangeLinesRef.current.forEach(line => {
+      try { seriesRef.current.removePriceLine(line) } catch (_) {}
+    })
+    rangeLinesRef.current = []
+
+    if (!rangeLevel) return
+
+    // Draw new range lines
+    const lines = buildRangeLines(rangeLevel)
+    lines.forEach(config => {
+      const line = seriesRef.current.createPriceLine(config)
+      rangeLinesRef.current.push(line)
+    })
+
+  }, [rangeLevel])
 
   // Create chart on mount
   useEffect(() => {
@@ -49,6 +75,29 @@ export function CandlestickChart({ candles, loading, error, symbol, onNewTick, i
       wickDownColor: '#ef5350',
     })
 
+    // 9 EMA — faster, blue line
+    const ema9Series = chart.addSeries(LineSeries, {
+      color: '#2962ff',
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      crosshairMarkerVisible: false,
+      title: '9 EMA',
+    })
+
+    // 15 EMA — slower, orange line
+    const ema15Series = chart.addSeries(LineSeries, {
+      color: '#ff9800',
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      crosshairMarkerVisible: false,
+      title: '15 EMA',
+    })
+
+    ema9Ref.current  = ema9Series
+    ema15Ref.current = ema15Series
+
     // Subscribe to crosshair move — fires as cursor moves over candles
     chart.subscribeCrosshairMove((param) => {
       if (!param.time || !param.seriesData) {
@@ -74,8 +123,18 @@ export function CandlestickChart({ candles, loading, error, symbol, onNewTick, i
   // Update chart data when candles change
   useEffect(() => {
     if (!seriesRef.current || !candles.length) return
-    liveCandle.current = null // reset live candle when new historical candles arrive
+
+    liveCandle.current = null
     seriesRef.current.setData(candles)
+
+    // Calculate and draw EMAs
+    if (ema9Ref.current && ema15Ref.current) {
+      const ema9Data  = calculateEMA(candles, 9)
+      const ema15Data = calculateEMA(candles, 15)
+      ema9Ref.current.setData(ema9Data)
+      ema15Ref.current.setData(ema15Data)
+    }
+
     chartRef.current.timeScale().fitContent()
     chartRef.current.priceScale('right').applyOptions({ autoScale: true })
   }, [candles])
