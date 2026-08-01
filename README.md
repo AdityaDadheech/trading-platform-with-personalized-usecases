@@ -1,150 +1,305 @@
 # Trading Platform
 
-An AI-assisted swing trading system for Indian equity markets built on Spring Boot + React.
+A full-stack market data platform for Indian equity markets built on Spring Boot, Kafka, TimescaleDB, and React.
 
 ---
 
-## Project Structure
+## Architecture
 
 ```
-trading-platform/
-├── trading-common/          Shared DTOs, enums, constants
-├── trading-kite-client/     Kite Connect SDK wrapper (auth + WebSocket + REST)
-├── trading-ingestion/       Tick consumer → Kafka publisher
-├── trading-aggregator/      Candle builder + historical sync + TimescaleDB writer
-├── trading-market-api/      Spring Boot app — REST API + WebSocket for the UI
-└── trading-ui/              React dashboard (separate build)
+Zerodha Kite Connect (WebSocket + REST)
+            │
+    ┌───────▼────────┐
+    │ trading-kite-  │  Auth · WebSocket lifecycle
+    │ client         │  Historical fetch · Instrument registry
+    └───────┬────────┘
+            │ ticks
+    ┌───────▼────────┐
+    │ trading-       │  Normalize · resolve symbol
+    │ ingestion      │  Publish to Kafka
+    └───────┬────────┘
+            │
+       ┌────▼─────────────────┐
+       │      Kafka           │  trading.ticks (3 partitions)
+       └────┬─────────────────┘
+            │                 │
+    ┌───────▼──────┐  ┌───────▼──────────┐
+    │ trading-     │  │ trading-market-  │
+    │ aggregator   │  │ api              │
+    │              │  │                  │
+    │ 1m/5m/15m    │  │ Redis cache LTP  │
+    │ candle build │  │ WebSocket push   │
+    └───────┬──────┘  └───────┬──────────┘
+            │                 │
+    ┌───────▼─────────────────▼──────────┐
+    │         TimescaleDB + Redis        │
+    └────────────────────────────────────┘
+                      │
+    ┌─────────────────▼──────────────────┐
+    │         React Dashboard            │
+    │  Candlestick · EMA · Range levels  │
+    └────────────────────────────────────┘
 ```
+
+---
+
+## Modules
+
+| Module | Responsibility |
+|--------|---------------|
+| `trading-common` | Shared DTOs, enums, Kafka topic constants |
+| `trading-kite-client` | Kite Connect SDK wrapper — auth, WebSocket, historical API, instrument registry (63,947 instruments) |
+| `trading-ingestion` | Consumes WebSocket ticks, normalizes, publishes to Kafka |
+| `trading-aggregator` | Builds OHLCV candles from Kafka ticks, historical sync, daily 8:30 AM scheduler |
+| `trading-market-api` | Spring Boot app — REST API, WebSocket broadcast, range calculator |
+| `trading-ui` | React + Vite dashboard |
+
+---
+
+## Stack
+
+**Backend:** Java 21 · Spring Boot 3.2 · Apache Kafka · Spring Data Redis  
+**Database:** TimescaleDB (PostgreSQL 16 with time-series extension)  
+**Cache:** Redis 7  
+**Frontend:** React 18 · Vite · TradingView Lightweight Charts  
+**Infrastructure:** Docker Compose  
+**Broker API:** Zerodha Kite Connect v4.0.0
 
 ---
 
 ## Prerequisites
 
-| Tool | Version | Notes |
-|------|---------|-------|
-| JDK | 21 | `java -version` to verify |
-| Maven | 3.9+ | or use IntelliJ bundled Maven |
-| Docker Desktop | Latest | Runs all infra locally |
-| Node.js | 20 LTS | For React frontend |
+| Tool | Version |
+|------|---------|
+| JDK | 21 |
+| Maven | 3.9+ |
+| Docker Desktop | Latest |
+| Node.js | 20 LTS |
 
 ---
 
-## Step 1: Install the Kite Connect SDK
+## Setup
 
-The Kite Connect Java SDK is not on Maven Central. Install it to your local Maven repo:
+### 1. Install Kite Connect SDK
 
-1. Download the latest JAR from:
-   https://github.com/zerodhatech/javakiteconnect/releases
+The SDK is not on Maven Central. Install it to your local `.m2`:
 
-2. Run (replace filename if version differs):
 ```bash
 mvn install:install-file \
-  -Dfile=kiteconnect-3.2.0.jar \
+  -Dfile=kiteconnect-4.0.0.jar \
   -DgroupId=com.zerodha \
   -DartifactId=kiteconnect \
-  -Dversion=3.2.0 \
+  -Dversion=4.0.0 \
   -Dpackaging=jar
 ```
 
----
+Download the JAR from: https://github.com/zerodhatech/javakiteconnect/releases
 
-## Step 2: Start Infrastructure
+### 2. Start infrastructure
 
 ```bash
 docker-compose up -d
 ```
 
-This starts:
-- TimescaleDB on port 5432
-- Redis on port 6379
-- Kafka on port 9092
-- Kafka UI on http://localhost:8090
+Starts: TimescaleDB (5432) · Redis (6379) · Kafka (9092) · Kafka UI (8090)
 
----
+### 3. Create Kafka topics
 
-## Step 3: Configure Credentials
-
-Copy the dev config template:
 ```bash
-cp trading-kite-client/src/main/resources/application-dev.yml \
-   trading-market-api/src/main/resources/application-dev.yml
+docker exec -it trading-kafka kafka-topics --create \
+  --topic trading.ticks --bootstrap-server localhost:9092 \
+  --partitions 3 --replication-factor 1
+
+docker exec -it trading-kafka kafka-topics --create \
+  --topic trading.ohlcv.candles --bootstrap-server localhost:9092 \
+  --partitions 3 --replication-factor 1
+
+docker exec -it trading-kafka kafka-topics --create \
+  --topic trading.instruments --bootstrap-server localhost:9092 \
+  --partitions 1 --replication-factor 1
 ```
 
-Edit `application-dev.yml` and fill in:
+### 4. Configure credentials
+
+Create `trading-market-api/src/main/resources/application-dev.yml`:
+
 ```yaml
 kite:
   api-key: YOUR_API_KEY
   api-secret: YOUR_API_SECRET
+
+spring:
+  jpa:
+    hibernate:
+      ddl-auto: none
+
+logging:
+  level:
+    com.trading: DEBUG
 ```
 
-**Never commit application-dev.yml** — it's in `.gitignore`.
+Get your API key and secret from: https://developers.kite.trade
 
----
+> **Note:** This file is gitignored. Never commit credentials.
 
-## Step 4: Build
+### 5. Build
 
 ```bash
 mvn clean install -DskipTests
 ```
 
----
+### 6. Run backend
 
-## Step 5: Run
+In IntelliJ: Run `TradingPlatformApplication` with active profile `dev`
 
+Or via Maven:
 ```bash
 cd trading-market-api
 mvn spring-boot:run -Dspring-boot.run.profiles=dev
 ```
 
----
+### 7. Authenticate with Kite
 
-## Step 6: Authenticate with Kite
-
-1. Open in browser: http://localhost:8080/api/v1/auth/login
-2. You'll be redirected to Kite's login page
-3. Log in with your Zerodha credentials
-4. Kite redirects back to your app with the access token
-5. WebSocket tick stream starts automatically
-
-After successful auth, copy the access_token from the logs and paste it into
-`application-dev.yml` under `kite.access-token` so you don't re-login on restart.
-
----
-
-## Auth Flow Diagram
-
+Open in browser:
 ```
-Browser → GET /api/v1/auth/login
-       ← 302 redirect to https://kite.trade/connect/login?api_key=xxx
-
-User logs in at kite.trade
-
-Kite  → GET /api/v1/auth/callback?request_token=yyy&status=success
-      ← KiteAuthService.generateSession(request_token)
-      ← access_token set on KiteConnect bean
-      ← WebSocket connection initiated
+http://localhost:8080/api/v1/auth/login
 ```
+
+Log in with your Zerodha credentials. After successful login you are redirected back to the UI and the WebSocket tick stream starts automatically.
+
+> The access token expires daily at 6:00 AM IST. Re-login each morning before market open.
+
+### 8. Run frontend
+
+```bash
+cd trading-ui
+npm install
+npm run dev
+```
+
+Open: http://localhost:5173
 
 ---
 
-## Key Endpoints
+## Sync Historical Data
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /api/v1/auth/login | Redirects to Kite login page |
-| GET | /api/v1/auth/callback | Kite OAuth callback (set as redirect URL in app) |
-| GET | /api/v1/auth/status | Check if authenticated |
-| GET | /api/v1/instruments | Search instruments |
-| GET | /api/v1/ohlcv/{token} | Historical candles |
-| GET | /api/v1/quote/{token} | Latest tick from Redis |
-| WS  | /ws/ticks | Live tick stream to UI |
+After first login, populate the database with historical OHLCV data:
+
+```bash
+# 10 years of daily candles — NIFTY 50
+curl -X POST "http://localhost:8080/api/v1/historical/sync/256265/full?interval=day&days=3650"
+
+# 10 years of daily candles — BANKNIFTY
+curl -X POST "http://localhost:8080/api/v1/historical/sync/260105/full?interval=day&days=3650"
+
+# 60 days of 1-minute candles — NIFTY 50
+curl -X POST "http://localhost:8080/api/v1/historical/sync/256265/full?interval=minute&days=60"
+
+# 60 days of 1-minute candles — BANKNIFTY
+curl -X POST "http://localhost:8080/api/v1/historical/sync/260105/full?interval=minute&days=60"
+```
+
+The daily scheduler at 8:30 AM IST keeps data fresh automatically after initial sync.
 
 ---
 
-## .gitignore additions
+## REST API Reference
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/v1/auth/login` | Redirect to Kite login |
+| GET | `/api/v1/auth/status` | Authentication + WebSocket status |
+| GET | `/api/v1/ohlcv/{token}?interval=minute&limit=375` | Latest N candles |
+| GET | `/api/v1/ohlcv/{token}/range?interval=day&from=&to=` | Candles in date range |
+| GET | `/api/v1/range` | VIX-based daily + weekly ranges for NIFTY and BANKNIFTY |
+| GET | `/api/v1/quote/{token}` | Latest tick from Redis |
+| GET | `/api/v1/watchlist` | Get watchlist |
+| POST | `/api/v1/watchlist/{token}` | Add to watchlist |
+| DELETE | `/api/v1/watchlist/{token}` | Remove from watchlist |
+| GET | `/api/v1/instruments/search?q=RELIANCE` | Search instruments |
+| POST | `/api/v1/instruments/watchlist/{token}?syncHistory=true` | Add + auto-sync history |
+| POST | `/api/v1/historical/sync/{token}?interval=minute&days=5` | Manual historical sync |
+| POST | `/api/v1/historical/sync/{token}/full?interval=day&days=3650` | Full history sync (chunked) |
+| WS | `/ws/ticks` | Live tick stream |
+
+### Common instrument tokens
+
+| Token | Instrument |
+|-------|-----------|
+| 256265 | NIFTY 50 |
+| 260105 | NIFTY BANK |
+| 264969 | India VIX |
+| 408065 | RELIANCE |
+| 738561 | INFY |
+| 341249 | TCS |
+
+---
+
+## WebSocket Protocol
+
+Connect to `ws://localhost:8080/ws/ticks`
+
+**Subscribe:**
+```json
+{ "action": "subscribe", "tokens": [256265, 260105] }
+```
+
+**Unsubscribe:**
+```json
+{ "action": "unsubscribe", "tokens": [256265] }
+```
+
+**Incoming tick:**
+```json
+{
+  "instrumentToken": 256265,
+  "tradingSymbol": "NIFTY 50",
+  "lastPrice": 24183.40,
+  "openPrice": 24062.00,
+  "highPrice": 24220.35,
+  "lowPrice": 24069.05
+}
+```
+
+---
+
+## Database
+
+TimescaleDB runs on port 5432.
 
 ```
-application-dev.yml
-application-prod.yml
-*.env
+Host:     localhost
+Port:     5432
+Database: tradingdb
+Username: trading
+Password: trading123
 ```
+
+Key tables:
+
+| Table | Description |
+|-------|-------------|
+| `ohlcv_candles` | TimescaleDB hypertable — all OHLCV data partitioned by time |
+| `instruments` | NSE/NFO instrument master list |
+| `watchlist` | Saved instrument watchlist |
+
+---
+
+## Infrastructure
+
+| Service | Port | URL |
+|---------|------|-----|
+| Spring Boot API | 8080 | http://localhost:8080 |
+| React UI | 5173 | http://localhost:5173 |
+| Kafka UI | 8090 | http://localhost:8090 |
+| TimescaleDB | 5432 | — |
+| Redis | 6379 | — |
+
+---
+
+## Notes
+
+- Kite Connect WebSocket only connects during market hours (9:00–15:30 IST, Mon–Fri). `400 Bad Request` outside these hours is expected.
+- The `trading-ingestion` module requires `trading-kite-client` on the classpath. Both are bundled into `trading-market-api` as dependencies.
+- Minute-level historical data is limited to 60 days by the Kite Connect API.
+- The `InstrumentRegistry` loads all 63,947 NSE/NFO instruments into memory at startup. This is intentional — O(1) token-to-symbol resolution on the tick processing hot path.
